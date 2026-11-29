@@ -18,10 +18,12 @@ options:
   tts_engine: "tts.piper"
   keep_recordings: 0
   denoise: true
+  min_volume: 50
 schema:
   tts_engine: str
   keep_recordings: int(0,200)
   denoise: bool
+  min_volume: int(0,100)
   lan_token: password?
 map:
   - config:rw

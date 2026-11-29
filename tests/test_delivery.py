@@ -111,9 +111,24 @@ def fake_ha(monkeypatch):
                         AsyncMock(return_value={"state": "playing", "attributes": {}}))
     monkeypatch.setattr(srv.ha, "pause", AsyncMock(return_value=200))
     monkeypatch.setattr(srv.ha, "play", AsyncMock(return_value=200))
+    monkeypatch.setattr(srv.ha, "set_volume", AsyncMock(return_value=200))
     monkeypatch.setattr(srv.ha, "get_registry", AsyncMock(return_value={
         "devices": [], "entities": [], "esphome_names": {}, "fetched_at": 1.0}))
     return srv.ha
+
+
+@pytest.fixture(autouse=True)
+def _clean_volume_floor():
+    def drop():
+        for t in srv.volume_floor._tasks.values():
+            t.cancel()
+        srv.volume_floor._saved.clear()
+        srv.volume_floor._floor.clear()
+        srv.volume_floor._deadlines.clear()
+        srv.volume_floor._tasks.clear()
+    drop()
+    yield
+    drop()
 
 
 @pytest.fixture(autouse=True)
@@ -386,3 +401,53 @@ async def test_intercom_second_press_is_queued_and_answered_at_once(
     assert fake_ha.play_media.await_count == 2
     assert srv.activity["b"]["last_broadcast"]["results"]["media_player.shared"]["outcome"] == "ok"
     assert lb["outcome"] == "queued"               # the old entry object, replaced
+
+
+# ── volume floor ─────────────────────────────────────────────────────────────
+
+def stv(entity, features, volume, state="idle", **extra):
+    s = st(entity, features, state)
+    s["attributes"].update(volume_level=volume, **extra)
+    return s
+
+
+async def test_quiet_speaker_is_raised_to_min_volume_and_restored(
+    www_dir, fake_options, fake_ha, fast_delete,
+):
+    fake_ha.get_states.return_value = [stv("media_player.echo", ESPHOME, 0.2)]
+    fake_ha.get_state.return_value = stv("media_player.echo", ESPHOME, 0.5)
+    await srv._play_on_targets(b"RIFF", "wav", 0.1, ["media_player.echo"], name="v1")
+
+    fake_ha.set_volume.assert_awaited_once_with("media_player.echo", 0.5)
+    await asyncio.sleep(2.3)                       # 0.1 + 2.0 s restore
+    assert fake_ha.set_volume.await_args_list[-1].args == ("media_player.echo", 0.2)
+
+
+async def test_loud_speaker_and_ma_player_are_left_alone(
+    www_dir, fake_options, fake_ha, fast_delete,
+):
+    fake_ha.get_states.return_value = [
+        stv("media_player.loud", ESPHOME, 0.7),
+        stv("media_player.ma", ESPHOME, 0.1, mass_player_type="player")]
+    await srv._play_on_targets(b"RIFF", "wav", 0.1,
+                               ["media_player.loud", "media_player.ma"], name="v2")
+    fake_ha.set_volume.assert_not_called()
+
+
+async def test_min_volume_option_zero_turns_the_floor_off(
+    www_dir, fake_ha, fast_delete, monkeypatch,
+):
+    monkeypatch.setattr(srv, "load_options", lambda: {"min_volume": 0})
+    fake_ha.get_states.return_value = [stv("media_player.echo", ESPHOME, 0.1)]
+    await srv._play_on_targets(b"RIFF", "wav", 0.1, ["media_player.echo"], name="v3")
+    fake_ha.set_volume.assert_not_called()
+
+
+async def test_volume_changed_during_broadcast_is_kept(
+    www_dir, fake_options, fake_ha, fast_delete,
+):
+    fake_ha.get_states.return_value = [stv("media_player.echo", ESPHOME, 0.2)]
+    fake_ha.get_state.return_value = stv("media_player.echo", ESPHOME, 0.8)
+    await srv._play_on_targets(b"RIFF", "wav", 0.1, ["media_player.echo"], name="v4")
+    await asyncio.sleep(2.3)
+    fake_ha.set_volume.assert_awaited_once_with("media_player.echo", 0.5)

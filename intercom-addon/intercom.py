@@ -15,6 +15,7 @@ from aiohttp.abc import AbstractAccessLogger
 from ha_client import ANNOUNCE_MARGIN, PLAY_TIMEOUT, HAClient
 from chimes import ChimeMixer
 from ducking import Ducker
+from volume import VolumeFloor
 from airtime import Airtime
 from talkback import TalkbackWindows
 import channel
@@ -35,6 +36,7 @@ mixer = ChimeMixer(sample_rate=DEFAULT_SAMPLE_RATE, sample_width=2, channels=1)
 _mixers: dict[int, ChimeMixer] = {DEFAULT_SAMPLE_RATE: mixer}
 # Fallback for players without MEDIA_ANNOUNCE: pause, play, resume.
 ducker = Ducker(ha)
+volume_floor = VolumeFloor(ha)
 # One broadcast at a time per speaker; later ones wait (bounded).
 airtime = Airtime()
 talkback = TalkbackWindows()
@@ -65,6 +67,7 @@ DEFAULT_DENOISE = True
 
 # Off by default: every conversation on disk is a privacy cost to opt into.
 DEFAULT_KEEP_RECORDINGS = 0
+DEFAULT_MIN_VOLUME = 50   # %; quieter non-MA speakers are raised for a broadcast
 
 # A served media name lives this long past the audio's end (players may start
 # late; the name is unguessable). The /config/www fallback is public, so it
@@ -135,6 +138,15 @@ def denoise_enabled() -> bool:
     except (OSError, json.JSONDecodeError, AttributeError) as e:
         log.warning("could not read the denoise option (%s) — using default", e)
         return DEFAULT_DENOISE
+
+
+def min_volume() -> float:
+    """Broadcast volume floor (0..1) from options.json; 0 = off."""
+    try:
+        value = int(load_options().get("min_volume", DEFAULT_MIN_VOLUME))
+    except (OSError, json.JSONDecodeError, TypeError, ValueError, AttributeError):
+        value = DEFAULT_MIN_VOLUME
+    return max(0, min(100, value)) / 100.0
 
 
 def keep_recordings() -> int:
@@ -812,7 +824,7 @@ async def _play_on_targets(
             results[player] = {"ok": False, "outcome": "busy",
                                "error": f"speaker busy for another {busy:.0f}s"}
             continue
-        job = (player, slot, supports_announce(state))
+        job = (player, slot, supports_announce(state), state)
         if slot.wait > 0:
             log.info("queued  %s  starts in %.1fs", player, slot.wait)
             results[player] = {"ok": None, "outcome": "queued",
@@ -824,8 +836,9 @@ async def _play_on_targets(
     if now_jobs:
         log.info("playing on %d player(s): %s", len(now_jobs), [j[0] for j in now_jobs])
         done = await asyncio.gather(
-            *(_deliver(p, media_url, duration, slot, a) for p, slot, a in now_jobs))
-        for (player, _, _), result in zip(now_jobs, done):
+            *(_deliver(p, media_url, duration, slot, a, state=s)
+              for p, slot, a, s in now_jobs))
+        for (player, _, _, _), result in zip(now_jobs, done):
             results[player] = result
 
     if later_jobs:
@@ -877,10 +890,28 @@ def announce_timeout(duration: float) -> float:
     return max(PLAY_TIMEOUT, duration + ANNOUNCE_MARGIN)
 
 
+async def _raise_volume(player: str, state: Optional[dict]) -> bool:
+    """Lift `player` to the min_volume option if quieter (not MA players:
+    their announce_volume_min does it). True if it was raised."""
+    floor = min_volume()
+    if floor <= 0:
+        return False
+    if state is None:
+        try:
+            state = await ha.get_state(player)
+        except Exception as e:
+            log.warning("volume floor: read %s failed: %s", player, e)
+            return False
+    return await volume_floor.raise_to(player, state, floor)
+
+
 async def _deliver(player: str, media_url: str, duration: float, slot,
-                   use_announce: bool) -> dict:
-    """play_media on one player in its booked slot; frees the slot on failure."""
+                   use_announce: bool, *, state: Optional[dict] = None) -> dict:
+    """play_media on one player in its booked slot; frees the slot on failure.
+
+    `state`: the player's state when booked; None = read it now."""
     via = "announce" if use_announce else "duck"
+    raised = await _raise_volume(player, state)
     try:
         if use_announce:
             # MA-backed players answer after the clip ends; a fixed 4 s cut a
@@ -904,6 +935,11 @@ async def _deliver(player: str, media_url: str, duration: float, slot,
         log.error("play_media failed for %s: %s", player, error)
         airtime.cancel(slot)
         return {"ok": False, "outcome": "error", "via": via, "error": error}
+    finally:
+        if raised:
+            # Announce returns when the clip ends on MA players but right
+            # away on ESPHome; wait out the clip either way.
+            volume_floor.schedule_restore(player, duration + 2.0)
     log.info("HA API  player=%s  via=%s  status=%d", player, via, status)
     if 200 <= status < 300:
         return {"ok": True, "outcome": "ok", "via": via, "status": status}
@@ -916,7 +952,7 @@ async def _deliver_later(jobs: list, results: dict, media_url: str,
                          duration: float, filepath: Path,
                          linger: float) -> None:
     """Play queued jobs as their slots open; the media file outlives them."""
-    async def one(player, slot, use_announce):
+    async def one(player, slot, use_announce, _state):
         await asyncio.sleep(max(0.0, slot.start - airtime.now()))
         results[player] = await _deliver(player, media_url, duration, slot, use_announce)
 
