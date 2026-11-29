@@ -111,6 +111,21 @@ class HAClient:
         finally:
             resp.release()
 
+    async def set_volume(self, entity_id: str, level: float) -> int:
+        """media_player.volume_set (level 0..1); raises on HTTP >= 300."""
+        resp = await self.session.post(
+            f"{HA_API}/services/media_player/volume_set",
+            headers=self._auth_headers(),
+            json={"entity_id": entity_id, "volume_level": round(level, 3)},
+            timeout=ClientTimeout(total=PLAY_TIMEOUT),
+        )
+        try:
+            if resp.status >= 300:
+                raise RuntimeError(f"volume_set returned HTTP {resp.status}")
+            return resp.status
+        finally:
+            resp.release()
+
     async def pause(self, entity_id: str) -> int:
         resp = await self.session.post(
             f"{HA_API}/services/media_player/media_pause",
