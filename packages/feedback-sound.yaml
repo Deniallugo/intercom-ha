@@ -3,8 +3,7 @@
 #
 #   tick         on air (hold threshold passed)
 #   blip-blip    delivered
-#   bonk-bonk    not delivered (add-on down, 502, timeout); once at boot if
-#                the add-on is unreachable
+#   bonk-bonk    not delivered (add-on down, 502, timeout)
 #   busy tone    a message is playing, or the recorder is busy
 #   triple beep  recording limit reached
 #
@@ -82,9 +81,11 @@ script:
   - id: fb_limit
     then:
       - lambda: fb_play(id(${feedback_src}), FB_LIMIT, ${feedback_rate});
+  # Silent: with api reboot_timeout the device reboots every few minutes while
+  # HA is down, and a tone on each boot was a loud buzz out of nowhere.
   - id: fb_boot_offline
     then:
-      - lambda: fb_play(id(${feedback_src}), FB_ERROR, ${feedback_rate});
+      - logger.log: "feedback: add-on unreachable at boot (silent)"
 
   - id: fb_incoming_start
     then:
